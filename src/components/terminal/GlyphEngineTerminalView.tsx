@@ -13,6 +13,7 @@ import { linkAt } from "../../lib/terminal/linkDetection";
 import { encodeKeyEvent } from "../../lib/terminal/keyEncoding";
 import { encodeMouseReport, type MouseButton } from "../../lib/terminal/mouseReporting";
 import { readPrimarySelection, setPrimarySelection } from "../../lib/terminal/primarySelection";
+import { suggest, type HistoryItem } from "../../lib/terminal/completion/suggest";
 import { MouseTrackingLevel } from "../../lib/terminal/engineProtocol";
 import {
   closeTerminalSession,
@@ -163,10 +164,11 @@ function selectionToViewport(
 }
 
 /** Splits a rendered line into its shell-prompt prefix (matched by the
- * same heuristic the old xterm.js-based TerminalView used: text up to and
- * including the last `$ `/`# `/`% `/`> ` prompt terminator) and whatever
- * follows it — the "active input" both Select All and the `quote`
- * built-in below care about.
+ * text up to and including the first `$ `/`# `/`% `/`> `/`❯ ` prompt
+ * terminator) and whatever follows it — the "active input" that Select
+ * All, the `quote` built-in and the auto-complete care about. The first
+ * terminator, not the last, so a typed `echo hi > out.txt` or `ls # note`
+ * stays whole instead of being cut at its own `> `/`# `.
  *
  * `getRowText` returns the row padded out to the full column width (blank
  * cells are literal spaces), unlike xterm.js's `translateToString(true)`
@@ -175,7 +177,7 @@ function selectionToViewport(
  * instead of stopping at the actual end of what was typed. */
 function activeInputRange(lineText: string): { start: number; text: string } {
   const trimmed = lineText.replace(/\s+$/, "");
-  const match = trimmed.match(/^(.*(?:\$\s|#\s|%\s|>\s))/);
+  const match = trimmed.match(/^(.*?(?:\$\s|#\s|%\s|>\s|❯\s))/);
   const start = match ? match[1].length : 0;
   return { start, text: trimmed.slice(start) };
 }
@@ -363,6 +365,24 @@ export function GlyphEngineTerminalView({
   });
 
   const imeOverlayRef = useRef<HTMLSpanElement | null>(null);
+  /** Ghost-text auto-complete: the dim overlay after the cursor, and the
+   * suggestion it shows (`suffix` is what Tab types). */
+  const suggestionOverlayRef = useRef<HTMLSpanElement | null>(null);
+  const suggestionRef = useRef<{ suffix: string } | null>(null);
+  /** Grid state the last suggestion was worked out for, so frames that
+   * change nothing on the prompt line don't redo the work. */
+  const suggestionKeyRef = useRef("");
+  /** Bumped per suggestion request; a reply for an older one is dropped. */
+  const suggestionRequestRef = useRef(0);
+  const suggestionFrameRef = useRef(0);
+  const suggestionTimerRef = useRef(0);
+  /** Command history, loaded on first use (see `completion_history`). */
+  const historyRef = useRef<{ items: HistoryItem[]; max: number } | null>(null);
+  const historyLoadRef = useRef<Promise<void> | null>(null);
+  const sshHostsRef = useRef<Promise<string[]> | null>(null);
+  /** The shell's folder as of the last suggestion, for recording commands. */
+  const shellCwdRef = useRef<string | null>(null);
+  const autocompleteRef = useRef(settings?.autocomplete ?? true);
   /** Cursor cell the current IME composition started at, so the preview
    * overlay stays anchored there as the composed text changes length. */
   const imeAnchorRef = useRef<{ row: number; col: number } | null>(null);
@@ -526,6 +546,7 @@ export function GlyphEngineTerminalView({
             rendererRef.current?.applyFrameBytes(data);
             updateScrollbarThumb();
             syncSelectionToView();
+            scheduleSuggestion();
           } catch (err) {
             console.error("[GlyphEngineTerminalView] failed to apply frame:", err);
           }
@@ -631,6 +652,7 @@ export function GlyphEngineTerminalView({
       onSessionResize(pane.paneId, cols, rows);
       updateScrollbarThumb();
       paintSelection();
+      hideSuggestion();
       const sessionId = sessionIdRef.current;
       if (sessionId) {
         void resizeTerminalSession(sessionId, { cols, rows }).catch((error: unknown) =>
@@ -685,6 +707,7 @@ export function GlyphEngineTerminalView({
 
       // displayOffset counts lines back into history, so wheel-down (deltaY > 0)
       // must shrink it to move toward newer output (standard, non-"natural" scroll).
+      hideSuggestion();
       const delta = -Math.sign(e.deltaY) * WHEEL_LINES_PER_TICK;
       const history = renderer.getHistorySize();
       const next = Math.max(0, Math.min(history, renderer.getDisplayOffset() + delta));
@@ -696,6 +719,8 @@ export function GlyphEngineTerminalView({
     return () => {
       disposed = true;
       cancelAnimationFrame(resizeFrame);
+      cancelAnimationFrame(suggestionFrameRef.current);
+      window.clearTimeout(suggestionTimerRef.current);
       window.clearTimeout(startupCommandTimer);
       resizeObserver.disconnect();
       fitToHostRef.current = null;
@@ -722,7 +747,13 @@ export function GlyphEngineTerminalView({
     rendererRef.current?.setVisible(active);
     rendererRef.current?.setFocused(active && isPaneActive);
     rendererRef.current?.setBlinkEnabled(active && isPaneActive && (settings?.cursorBlink ?? true));
+    if (!active || !isPaneActive) hideSuggestion();
   }, [active, isPaneActive, settings?.cursorBlink]);
+
+  useEffect(() => {
+    autocompleteRef.current = settings?.autocomplete ?? true;
+    if (!autocompleteRef.current) hideSuggestion();
+  }, [settings?.autocomplete]);
 
   useEffect(() => {
     if (active && isPaneActive && !searchOpen) {
@@ -1029,10 +1060,133 @@ export function GlyphEngineTerminalView({
    * rather than act locally. Holding Shift always bypasses reporting,
    * matching xterm's own convention, so users aren't locked out of
    * selecting, pasting or the context menu inside e.g. htop. */
+  const hideSuggestion = () => {
+    suggestionRequestRef.current++;
+    suggestionKeyRef.current = "";
+    suggestionRef.current = null;
+    const overlay = suggestionOverlayRef.current;
+    if (overlay && overlay.style.display !== "none") {
+      overlay.style.display = "none";
+      overlay.textContent = "";
+    }
+  };
+
+  /** Recomputes the ghost text on the next animation frame (coalescing a
+   * burst of frames into one check). */
+  const scheduleSuggestion = () => {
+    cancelAnimationFrame(suggestionFrameRef.current);
+    suggestionFrameRef.current = requestAnimationFrame(() => void updateSuggestion());
+  };
+
+  const loadHistory = (): Promise<void> => {
+    historyLoadRef.current ??= invoke<HistoryItem[]>("completion_history")
+      .then((items) => {
+        historyRef.current = { items, max: items.reduce((max, item) => Math.max(max, item.last), 0) };
+      })
+      .catch(() => {
+        historyRef.current = { items: [], max: 0 };
+      });
+    return historyLoadRef.current;
+  };
+
+  /** Adds a command run at the prompt to the in-memory history (so it's
+   * suggested right away) and to Glyph's own log on disk. */
+  const recordCommand = (command: string) => {
+    if (!autocompleteRef.current) return;
+    const cwd = shellCwdRef.current;
+    const history = historyRef.current;
+    if (history) {
+      history.max += 1;
+      const existing = history.items.find((item) => item.command === command);
+      if (existing) {
+        existing.count += 1;
+        existing.last = history.max;
+        if (cwd && !existing.cwds.includes(cwd)) existing.cwds.push(cwd);
+      } else {
+        history.items.unshift({ command, count: 1, last: history.max, cwds: cwd ? [cwd] : [] });
+      }
+    }
+    void invoke("completion_record", { command, cwd }).catch(() => {});
+  };
+
+  /** Works out and shows the ghost-text suggestion for what's typed at the
+   * shell prompt — only when the shell itself is idle at its prompt and
+   * the cursor sits at the end of a one-row input. */
+  const updateSuggestion = async () => {
+    const renderer = rendererRef.current;
+    const sessionId = sessionIdRef.current;
+    const overlay = suggestionOverlayRef.current;
+    if (
+      !renderer ||
+      !sessionId ||
+      !overlay ||
+      !autocompleteRef.current ||
+      !activeRef.current ||
+      !isPaneActiveRef.current ||
+      document.activeElement !== inputRef.current ||
+      isComposingRef.current ||
+      selectionRef.current ||
+      renderer.getDisplayOffset() !== 0
+    ) {
+      hideSuggestion();
+      return;
+    }
+
+    const cursor = renderer.getCursorPosition();
+    const rowText = renderer.getRowText(cursor.row);
+    const key = `${cursor.row}:${cursor.col}:${rowText}`;
+    if (key === suggestionKeyRef.current) return;
+    hideSuggestion();
+    suggestionKeyRef.current = key;
+
+    const { cols } = lastSizeRef.current;
+    const { start } = activeInputRange(rowText);
+    const input = rowText.slice(start, cursor.col);
+    // No recognisable prompt on this row (or the input wrapped onto it),
+    // the cursor isn't at the end of the input, or nothing's typed yet.
+    if (start === 0 || cursor.col < start || rowText.slice(cursor.col).trim() || !input.trim() || cursor.col >= cols - 1) {
+      return;
+    }
+
+    const request = suggestionRequestRef.current;
+    const stale = () => request !== suggestionRequestRef.current;
+    const context = await invoke<{ shellIdle: boolean; cwd: string | null }>("completion_context", { sessionId }).catch(
+      () => null,
+    );
+    if (stale() || !context?.shellIdle) return;
+    shellCwdRef.current = context.cwd;
+    await loadHistory();
+    if (stale()) return;
+
+    const history = historyRef.current ?? { items: [], max: 0 };
+    const full = await suggest(input, {
+      history: history.items,
+      historyMax: history.max,
+      cwd: context.cwd,
+      listPaths: (partial, dirsOnly) =>
+        invoke<string[]>("completion_paths", { sessionId, partial, dirsOnly }).catch(() => []),
+      sshHosts: () => (sshHostsRef.current ??= invoke<string[]>("completion_ssh_hosts").catch(() => [])),
+    }).catch(() => null);
+    if (stale() || !full || !full.startsWith(input)) return;
+
+    // The ghost text has to fit on the rest of the cursor's row.
+    const room = cols - cursor.col;
+    const suffix = full.slice(input.length);
+    if (room <= 0 || !suffix) return;
+    const { cellWidth, cellHeight } = renderer.getCellMetrics();
+    suggestionRef.current = { suffix };
+    overlay.textContent = suffix.length > room ? `${suffix.slice(0, room - 1)}…` : suffix;
+    overlay.style.left = `${cursor.col * cellWidth}px`;
+    overlay.style.top = `${cursor.row * cellHeight}px`;
+    overlay.style.height = `${cellHeight}px`;
+    overlay.style.display = "block";
+  };
+
   const isReportingMouse = (event: { shiftKey: boolean }) =>
     !event.shiftKey && (rendererRef.current?.getMouseMode().tracking ?? MouseTrackingLevel.Off) !== MouseTrackingLevel.Off;
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    hideSuggestion();
     const button: MouseButton | null =
       event.button === 0 ? "left" : event.button === 1 ? "middle" : event.button === 2 ? "right" : null;
     if (!button) return;
@@ -1262,6 +1416,26 @@ export function GlyphEngineTerminalView({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Ghost-text auto-complete: Tab types the suggestion, Escape dismisses
+    // it. With no suggestion showing both go to the shell as usual.
+    const plainKey = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    const shown = suggestionRef.current;
+    if (shown && plainKey && !isComposingRef.current && (event.key === "Tab" || event.key === "Escape")) {
+      event.preventDefault();
+      hideSuggestion();
+      if (event.key === "Tab") sendBytes(shown.suffix);
+      return;
+    }
+    // Any other key changes the line (or may), so the ghost text goes away
+    // until the shell has echoed it; a lone modifier changes nothing.
+    if (!["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"].includes(event.key)) {
+      hideSuggestion();
+      // A key that leaves the grid unchanged sends no frame to recompute
+      // from, so check again shortly anyway.
+      window.clearTimeout(suggestionTimerRef.current);
+      suggestionTimerRef.current = window.setTimeout(scheduleSuggestion, 150);
+    }
+
     // Backspace/Delete with an active selection (e.g. from Select All)
     // erases the selected text instead of just the one char under the
     // cursor — ported from the old xterm.js-based `TerminalView`, which
@@ -1405,7 +1579,8 @@ export function GlyphEngineTerminalView({
       const sessionId = sessionIdRef.current;
       if (renderer && sessionId) {
         const cursor = renderer.getCursorPosition();
-        const { text } = activeInputRange(renderer.getRowText(cursor.row));
+        const { start, text } = activeInputRange(renderer.getRowText(cursor.row));
+        if (start > 0 && text.trim() && text.trim().toLowerCase() !== "quote") recordCommand(text.trim());
         if (text.trim().toLowerCase() === "quote") {
           event.preventDefault();
           void runQuoteEasterEgg(sessionId, sendBytes);
@@ -1839,6 +2014,7 @@ export function GlyphEngineTerminalView({
             autoCorrect="off"
             aria-hidden="true"
             onFocus={() => onActivatePane(pane.paneId)}
+            onBlur={hideSuggestion}
             onKeyDown={handleKeyDown}
             onInput={handleInput}
             onPaste={handlePaste}
@@ -1849,6 +2025,12 @@ export function GlyphEngineTerminalView({
           <span
             ref={imeOverlayRef}
             className="glyph-canvas-ime-overlay"
+            aria-hidden="true"
+            style={{ fontFamily: TERMINAL_FONT_FAMILY, fontSize: `${settings?.fontSize ?? 14}px`, lineHeight: LINE_HEIGHT }}
+          />
+          <span
+            ref={suggestionOverlayRef}
+            className="glyph-canvas-suggestion-overlay"
             aria-hidden="true"
             style={{ fontFamily: TERMINAL_FONT_FAMILY, fontSize: `${settings?.fontSize ?? 14}px`, lineHeight: LINE_HEIGHT }}
           />

@@ -1,3 +1,4 @@
+pub mod completion;
 pub mod engine;
 pub mod selection;
 pub mod session;

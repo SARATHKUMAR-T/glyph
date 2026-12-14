@@ -7,6 +7,10 @@ pub mod terminal;
 mod tray;
 mod workspace;
 
+use commands::completion::{
+    completion_context, completion_history, completion_paths, completion_record, completion_ssh_hosts,
+    CompletionState,
+};
 use commands::engine::{
     engine_attach_channel, engine_clear_selection, engine_feed_local, engine_scrollback_query,
     engine_search, engine_selection_range, engine_set_cursor_style, engine_set_palette,
@@ -40,6 +44,7 @@ pub fn run() {
         .manage(EngineManager::default())
         .manage(SystemMonitorState::default())
         .manage(PrimarySelectionState::default())
+        .manage(CompletionState::default())
         .manage(workspace_manager)
         .invoke_handler(tauri::generate_handler![
             create_terminal,
@@ -73,13 +78,20 @@ pub fn run() {
             get_primary_selection,
             save_session,
             load_session,
-            clear_session
+            clear_session,
+            completion_history,
+            completion_record,
+            completion_context,
+            completion_paths,
+            completion_ssh_hosts
         ])
         .setup(move |app| {
             if let Ok(app_dir) = app.path().app_data_dir() {
                 let ws_dir = app_dir.join("workspaces");
                 ws_mgr_clone.set_storage_dir(ws_dir);
                 ws_mgr_clone.set_session_path(app_dir.join("session.json"));
+                app.state::<CompletionState>()
+                    .set_log_path(app_dir.join("completion-history.jsonl"));
             }
             #[cfg(debug_assertions)]
             {

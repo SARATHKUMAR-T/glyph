@@ -18,6 +18,8 @@ export type TerminalSettings = {
   fontSize: number;
   showPerformanceBar: boolean;
   restoreTabsOnRestart: boolean;
+  /** Ghost-text command suggestions at the shell prompt (Tab accepts). */
+  autocomplete: boolean;
 };
 
 const DEFAULT_SETTINGS: TerminalSettings = {
@@ -33,6 +35,7 @@ const DEFAULT_SETTINGS: TerminalSettings = {
   fontSize: 14,
   showPerformanceBar: true,
   restoreTabsOnRestart: true,
+  autocomplete: true,
 };
 
 const STORAGE_KEY = "glyph_terminal_settings_v8";

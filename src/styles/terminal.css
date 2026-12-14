@@ -456,6 +456,20 @@
   z-index: 6;
 }
 
+/* Ghost-text auto-complete: the rest of the suggested command, drawn dim
+   after the cursor — see GlyphEngineTerminalView's updateSuggestion. Tab
+   types it; any other key hides it until the shell echoes the change. */
+.glyph-canvas-suggestion-overlay {
+  position: absolute;
+  display: none;
+  pointer-events: none;
+  white-space: pre;
+  overflow: hidden;
+  color: var(--glyph-fg);
+  opacity: 0.4;
+  z-index: 5;
+}
+
 /* Scrollback position indicator + drag-to-scroll, drawn as a DOM overlay
    rather than inside the canvas — see GlyphEngineTerminalView's
    updateScrollbarThumb. Replaces the themed native scrollbar the old
