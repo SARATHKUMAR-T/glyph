@@ -8,7 +8,7 @@ import { TERMINAL_FONT_FAMILY } from "../../lib/constants";
 import { CanvasGridRenderer, measureCellMetrics } from "../../lib/terminal/CanvasGridRenderer";
 import { WebGL2GridRenderer } from "../../lib/terminal/WebGL2GridRenderer";
 import type { GridRenderer, SelectionRange } from "../../lib/terminal/GridRenderer";
-import { absoluteRowToViewport, displayOffsetToReveal, viewportRowToGridLine } from "../../lib/terminal/coords";
+import { absoluteRowToViewport, displayOffsetToReveal, viewportRowToAbsolute, viewportRowToGridLine } from "../../lib/terminal/coords";
 import { linkAt } from "../../lib/terminal/linkDetection";
 import { encodeKeyEvent } from "../../lib/terminal/keyEncoding";
 import { encodeMouseReport, type MouseButton } from "../../lib/terminal/mouseReporting";
@@ -107,8 +107,10 @@ function wordBoundsAt(text: string, col: number): [number, number] {
 /** Whether a selection covers nothing but blank cells — e.g. a click on
  * empty space that jittered a pixel or two. Such a selection would paint
  * an empty highlight box and copy nothing, so it's treated as no selection.
- * `rowText` returns a viewport row padded to full width with spaces. */
-function isBlankSelection(sel: SelectionRange, rowText: (row: number) => string): boolean {
+ * `rowText` returns a row padded to full width with spaces, or null for a
+ * row that isn't on screen (scrolled away) — its text is unknown here, so
+ * the selection is assumed to cover something. */
+function isBlankSelection(sel: SelectionRange, rowText: (row: number) => string | null): boolean {
   // Normalize so (startRow, startCol) is the earlier end of the selection.
   const forward = sel.startRow < sel.endRow || (sel.startRow === sel.endRow && sel.startCol <= sel.endCol);
   const [top, firstCol, bottom, lastCol] = forward
@@ -116,6 +118,7 @@ function isBlankSelection(sel: SelectionRange, rowText: (row: number) => string)
     : [sel.endRow, sel.endCol, sel.startRow, sel.startCol];
   for (let row = top; row <= bottom; row++) {
     const text = rowText(row);
+    if (text === null) return false;
     let from = row === top ? firstCol : 0;
     let to = row === bottom ? lastCol : text.length - 1;
     if (sel.block) {
@@ -125,6 +128,38 @@ function isBlankSelection(sel: SelectionRange, rowText: (row: number) => string)
     if (text.slice(from, to + 1).trim()) return false;
   }
   return true;
+}
+
+/** Turns a selection held in absolute rows (counted from the top of the
+ * scrollback, so it stays on the same text while the view scrolls) into
+ * the viewport rows the renderer paints, clipped to the visible grid.
+ * Returns null when none of it is on screen. */
+function selectionToViewport(
+  sel: SelectionRange,
+  displayOffset: number,
+  historySize: number,
+  rows: number,
+  cols: number,
+): SelectionRange | null {
+  const startRow = absoluteRowToViewport(sel.startRow, displayOffset, historySize);
+  const endRow = absoluteRowToViewport(sel.endRow, displayOffset, historySize);
+  const forward = startRow < endRow || (startRow === endRow && sel.startCol <= sel.endCol);
+  let [top, topCol, bottom, bottomCol] = forward
+    ? [startRow, sel.startCol, endRow, sel.endCol]
+    : [endRow, sel.endCol, startRow, sel.startCol];
+  if (bottom < 0 || top >= rows) return null;
+  if (top < 0) {
+    top = 0;
+    if (!sel.block) topCol = 0;
+  }
+  if (bottom >= rows) {
+    bottom = rows - 1;
+    if (!sel.block) bottomCol = cols - 1;
+  }
+  if (sel.block) {
+    return { ...sel, startRow: top, endRow: bottom };
+  }
+  return { ...sel, startRow: top, startCol: topCol, endRow: bottom, endCol: bottomCol };
 }
 
 /** Splits a rendered line into its shell-prompt prefix (matched by the
@@ -342,13 +377,24 @@ export function GlyphEngineTerminalView({
   } | null>(null);
 
   const dragRef = useRef<{
+    /** Anchor row, absolute (from the top of scrollback), so scrolling
+     * mid-drag keeps the anchor on the text it was pressed on. */
     row: number;
     col: number;
     block: boolean;
     clientX: number;
     clientY: number;
+    /** Latest pointer position, to re-extend the selection when the view
+     * scrolls under a held drag (wheel while selecting). */
+    lastClientX: number;
+    lastClientY: number;
     moved: boolean;
   } | null>(null);
+  /** The current selection or search highlight in absolute rows (from the
+   * top of scrollback), or null. Kept here rather than in viewport rows so
+   * it stays on its text while the view scrolls; `paintSelection` maps it
+   * onto the visible grid after every scroll/frame. */
+  const selectionRef = useRef<SelectionRange | null>(null);
   /** The button whose press-drag-release is currently being forwarded to
    * the PTY as mouse reports (a mouse-aware program has requested
    * tracking) rather than treated as local text selection, or null. */
@@ -479,6 +525,7 @@ export function GlyphEngineTerminalView({
           try {
             rendererRef.current?.applyFrameBytes(data);
             updateScrollbarThumb();
+            syncSelectionToView();
           } catch (err) {
             console.error("[GlyphEngineTerminalView] failed to apply frame:", err);
           }
@@ -583,6 +630,7 @@ export function GlyphEngineTerminalView({
       rendererRef.current?.setGrid(cols, rows);
       onSessionResize(pane.paneId, cols, rows);
       updateScrollbarThumb();
+      paintSelection();
       const sessionId = sessionIdRef.current;
       if (sessionId) {
         void resizeTerminalSession(sessionId, { cols, rows }).catch((error: unknown) =>
@@ -743,18 +791,78 @@ export function GlyphEngineTerminalView({
     return { row, col };
   };
 
+  /** Converts a viewport row to an absolute row at the current scroll. */
+  const toAbsoluteRow = (viewportRow: number): number => {
+    const renderer = rendererRef.current;
+    if (!renderer) return viewportRow;
+    return viewportRowToAbsolute(viewportRow, renderer.getDisplayOffset(), renderer.getHistorySize());
+  };
+
+  /** Text of an absolute row if it's on screen, else null. */
+  const absoluteRowText = (absoluteRow: number): string | null => {
+    const renderer = rendererRef.current;
+    if (!renderer) return null;
+    const row = absoluteRowToViewport(absoluteRow, renderer.getDisplayOffset(), renderer.getHistorySize());
+    if (row < 0 || row >= lastSizeRef.current.rows) return null;
+    return renderer.getRowText(row);
+  };
+
+  /** Paints `selectionRef` onto the visible grid. `displayOffset` predicts
+   * a scroll position whose frame hasn't arrived yet (search reveal). */
+  const paintSelection = (displayOffset?: number) => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    const sel = selectionRef.current;
+    const { cols, rows } = lastSizeRef.current;
+    renderer.setSelection(
+      sel
+        ? selectionToViewport(sel, displayOffset ?? renderer.getDisplayOffset(), renderer.getHistorySize(), rows, cols)
+        : null,
+    );
+  };
+
+  /** Sets (absolute rows) or clears the highlighted selection. */
+  const showSelection = (sel: SelectionRange | null, displayOffset?: number) => {
+    selectionRef.current = sel;
+    paintSelection(displayOffset);
+  };
+
+  /** The selection a drag makes from its anchor to a pointer position. */
+  const dragSelectionAt = (clientX: number, clientY: number): SelectionRange | null => {
+    const drag = dragRef.current;
+    const cell = pixelToCell(clientX, clientY);
+    if (!drag || !cell) return null;
+    return { startRow: drag.row, startCol: drag.col, endRow: toAbsoluteRow(cell.row), endCol: cell.col, block: drag.block };
+  };
+
+  /** Runs after every frame: the view may have scrolled, so the highlight
+   * is re-mapped onto the grid, and a drag still in progress is extended
+   * to whatever text now sits under the pointer. */
+  const syncSelectionToView = () => {
+    const drag = dragRef.current;
+    if (drag?.moved) {
+      const sel = dragSelectionAt(drag.lastClientX, drag.lastClientY);
+      if (sel) {
+        showSelection(isBlankSelection(sel, absoluteRowText) ? null : sel);
+        return;
+      }
+    }
+    paintSelection();
+  };
+
   /** Fetches the authoritative selected text from the Rust engine (it
    * alone knows how to trim wide chars/reflow correctly) for the given
-   * viewport-space range, caching it for the copy keybinding. */
+   * absolute-row range, caching it for the copy keybinding. */
   const commitSelection = async (sel: SelectionRange) => {
     const sessionId = sessionIdRef.current;
     const renderer = rendererRef.current;
     if (!sessionId || !renderer) return;
-    const displayOffset = renderer.getDisplayOffset();
+    // grid line = viewportRow - displayOffset = absoluteRow - historySize
+    const historySize = renderer.getHistorySize();
     const text = await invoke<string | null>("engine_selection_range", {
       sessionId,
-      start: { line: viewportRowToGridLine(sel.startRow, displayOffset), column: sel.startCol },
-      end: { line: viewportRowToGridLine(sel.endRow, displayOffset), column: sel.endCol },
+      start: { line: sel.startRow - historySize, column: sel.startCol },
+      end: { line: sel.endRow - historySize, column: sel.endCol },
       block: sel.block,
     }).catch(() => null);
     selectedTextRef.current = text;
@@ -762,7 +870,7 @@ export function GlyphEngineTerminalView({
   };
 
   const clearSelection = () => {
-    rendererRef.current?.setSelection(null);
+    showSelection(null);
     selectedTextRef.current = null;
     const sessionId = sessionIdRef.current;
     if (sessionId) void invoke("engine_clear_selection", { sessionId }).catch(() => {});
@@ -778,14 +886,15 @@ export function GlyphEngineTerminalView({
     const cursor = renderer.getCursorPosition();
     const { start, text } = activeInputRange(renderer.getRowText(cursor.row));
     if (!text.length) return;
+    const row = toAbsoluteRow(cursor.row);
     const sel: SelectionRange = {
-      startRow: cursor.row,
+      startRow: row,
       startCol: start,
-      endRow: cursor.row,
+      endRow: row,
       endCol: start + text.length - 1,
       block: false,
     };
-    renderer.setSelection(sel);
+    showSelection(sel);
     void commitSelection(sel);
   };
 
@@ -988,8 +1097,9 @@ export function GlyphEngineTerminalView({
         clearSelection();
         return;
       }
-      const sel: SelectionRange = { startRow: cell.row, startCol: 0, endRow: cell.row, endCol: lineEnd - 1, block: false };
-      renderer.setSelection(sel);
+      const row = toAbsoluteRow(cell.row);
+      const sel: SelectionRange = { startRow: row, startCol: 0, endRow: row, endCol: lineEnd - 1, block: false };
+      showSelection(sel);
       void commitSelection(sel);
       return;
     }
@@ -1001,14 +1111,24 @@ export function GlyphEngineTerminalView({
         return;
       }
       const [start, end] = wordBoundsAt(rowText, cell.col);
-      const sel: SelectionRange = { startRow: cell.row, startCol: start, endRow: cell.row, endCol: end, block: false };
-      renderer.setSelection(sel);
+      const row = toAbsoluteRow(cell.row);
+      const sel: SelectionRange = { startRow: row, startCol: start, endRow: row, endCol: end, block: false };
+      showSelection(sel);
       void commitSelection(sel);
       return;
     }
 
     clearSelection();
-    dragRef.current = { row: cell.row, col: cell.col, block: event.altKey, clientX: event.clientX, clientY: event.clientY, moved: false };
+    dragRef.current = {
+      row: toAbsoluteRow(cell.row),
+      col: cell.col,
+      block: event.altKey,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      lastClientX: event.clientX,
+      lastClientY: event.clientY,
+      moved: false,
+    };
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1035,14 +1155,14 @@ export function GlyphEngineTerminalView({
     }
 
     if (drag) {
-      const cell = pixelToCell(event.clientX, event.clientY);
-      if (!cell) return;
+      drag.lastClientX = event.clientX;
+      drag.lastClientY = event.clientY;
       if (Math.abs(event.clientX - drag.clientX) > 2 || Math.abs(event.clientY - drag.clientY) > 2) {
         drag.moved = true;
       }
       if (drag.moved) {
-        const sel: SelectionRange = { startRow: drag.row, startCol: drag.col, endRow: cell.row, endCol: cell.col, block: drag.block };
-        renderer.setSelection(isBlankSelection(sel, (row) => renderer.getRowText(row)) ? null : sel);
+        const sel = dragSelectionAt(event.clientX, event.clientY);
+        if (sel) showSelection(isBlankSelection(sel, absoluteRowText) ? null : sel);
       }
       return;
     }
@@ -1112,10 +1232,15 @@ export function GlyphEngineTerminalView({
     }
 
     if (drag && drag.moved && renderer) {
-      const cell = pixelToCell(event.clientX, event.clientY) ?? { row: drag.row, col: drag.col };
-      const sel: SelectionRange = { startRow: drag.row, startCol: drag.col, endRow: cell.row, endCol: cell.col, block: drag.block };
-      if (isBlankSelection(sel, (row) => renderer.getRowText(row))) clearSelection();
-      else void commitSelection(sel);
+      const cell = pixelToCell(event.clientX, event.clientY);
+      const sel: SelectionRange = cell
+        ? { startRow: drag.row, startCol: drag.col, endRow: toAbsoluteRow(cell.row), endCol: cell.col, block: drag.block }
+        : { startRow: drag.row, startCol: drag.col, endRow: drag.row, endCol: drag.col, block: drag.block };
+      if (isBlankSelection(sel, absoluteRowText)) clearSelection();
+      else {
+        showSelection(sel);
+        void commitSelection(sel);
+      }
       return;
     }
 
@@ -1388,29 +1513,31 @@ export function GlyphEngineTerminalView({
       setSearchError(formatError(err));
       lastMatchRef.current = null;
       setMatchInfo(null);
-      renderer.setSelection(null);
+      showSelection(null);
       return;
     }
 
     if (!match) {
       lastMatchRef.current = null;
       setMatchInfo(null);
-      renderer.setSelection(null);
+      showSelection(null);
       return;
     }
     lastMatchRef.current = match;
     setMatchInfo({ index: match.index, count: match.count });
 
-    const historySize = renderer.getHistorySize();
-    const predictedOffset = displayOffsetToReveal(match.startRow, historySize);
-    renderer.setSelection({
-      startRow: absoluteRowToViewport(match.startRow, predictedOffset, historySize),
-      startCol: match.startCol,
-      endRow: absoluteRowToViewport(match.endRow, predictedOffset, historySize),
-      endCol: match.endCol,
-      block: false,
-      kind: "search",
-    });
+    const predictedOffset = displayOffsetToReveal(match.startRow, renderer.getHistorySize());
+    showSelection(
+      {
+        startRow: match.startRow,
+        startCol: match.startCol,
+        endRow: match.endRow,
+        endCol: match.endCol,
+        block: false,
+        kind: "search",
+      },
+      predictedOffset,
+    );
   };
 
   const handleSearchChange = (value: string) => {
@@ -1419,7 +1546,7 @@ export function GlyphEngineTerminalView({
     setMatchInfo(null);
     setSearchError(null);
     if (value) void runSearch("Next", value);
-    else rendererRef.current?.setSelection(null);
+    else showSelection(null);
   };
 
   const toggleRegexMode = () => {
@@ -1619,7 +1746,7 @@ export function GlyphEngineTerminalView({
                   void runSearch(e.shiftKey ? "Previous" : "Next", searchQuery);
                 } else if (e.key === "Escape") {
                   onCloseSearch();
-                  rendererRef.current?.setSelection(null);
+                  showSelection(null);
                   inputRef.current?.focus();
                 }
               }}
@@ -1682,7 +1809,7 @@ export function GlyphEngineTerminalView({
               onClick={(e) => {
                 e.stopPropagation();
                 onCloseSearch();
-                rendererRef.current?.setSelection(null);
+                showSelection(null);
                 inputRef.current?.focus();
               }}
               title="Close search (Escape)"
