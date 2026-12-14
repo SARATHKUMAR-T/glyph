@@ -17,7 +17,14 @@ cursors to remappable shortcuts and split panes.
 
 ------------------------------------------------------------------------
 
-## 🆕 What's New in v0.8.3
+## 🆕 What's New in v0.9.0
+
+-   **Auto-complete suggestions.** As you type at the prompt, Glyph shows the likely rest of the command as dim text after the cursor. Press **Tab** to accept it or **Esc** to hide it. When nothing is shown, Tab does your shell's normal completion. Suggestions come from your bash, zsh and fish history (commands you ran in the current folder rank first), files and folders, the subcommands and flags of common tools like git, npm, cargo, docker and kubectl, and hosts from `~/.ssh/config`. Everything stays on your computer. Turn it off in Settings → Auto-complete Suggestions
+-   Selecting text and then scrolling keeps the selection on the text you picked. You can start a selection at the bottom, scroll up with the mouse wheel while holding the button, and copy everything in between. Search highlights also stay on their match when you scroll
+
+------------------------------------------------------------------------
+
+## What's New in v0.8.3
 
 -   The **Ctrl+Alt+G** shortcut is sturdier. Glyph checks it every time it starts: if it points to an AppImage that has been moved, renamed or replaced, it is pointed at the copy of Glyph you're running. If Ctrl+Alt+G was taken by another shortcut, Glyph tries again on a later start once the key is free, instead of giving up for good
 -   Setting up the shortcut from the AppImage now talks to the desktop's own settings, not the copies bundled inside the AppImage
