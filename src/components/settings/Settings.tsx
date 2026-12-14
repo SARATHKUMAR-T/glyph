@@ -390,6 +390,17 @@ export function Settings({
                 {settings.restoreTabsOnRestart ? "ON" : "OFF"}
               </button>
             </div>
+            <div className="settings-row">
+              <span>Auto-complete Suggestions</span>
+              <button
+                type="button"
+                className={settings.autocomplete ? "settings-toggle is-active" : "settings-toggle"}
+                onClick={() => onUpdateSettings({ autocomplete: !settings.autocomplete })}
+                title="Shows the likely rest of a command as dim text; Tab accepts it"
+              >
+                {settings.autocomplete ? "ON" : "OFF"}
+              </button>
+            </div>
           </div>
         )}
       </div>
