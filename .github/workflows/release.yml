@@ -19,7 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: check
         run: |
           TAG="${GITHUB_REF_NAME#v}"
@@ -46,9 +46,9 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -88,7 +88,7 @@ jobs:
           DEB_SRC="$(find src-tauri/target/release/bundle/deb -name '*.deb' | head -n1)"
           cp "$DEB_SRC" "$OUT/glyph_${VERSION}_${ARCH}.deb"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bundles-${{ matrix.arch }}
           path: dist-release/*
@@ -98,9 +98,9 @@ jobs:
     needs: verify-version
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -158,7 +158,7 @@ jobs:
           # The in-app updater (scripts/self-update.sh) swaps this in place.
           COPYFILE_DISABLE=1 tar -czf "$OUT/Glyph_${VERSION}_universal.app.tar.gz" -C "$BUNDLE/macos" Glyph.app
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bundles-macos
           path: dist-release/*
@@ -168,9 +168,9 @@ jobs:
     needs: verify-version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -204,7 +204,7 @@ jobs:
           MSI_SRC="$(find "$BUNDLE/msi" -name '*.msi' | head -n1)"
           cp "$MSI_SRC" "$OUT/Glyph_${VERSION}_x64.msi"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bundles-windows
           path: dist-release/*
@@ -214,7 +214,7 @@ jobs:
     needs: [verify-version, build, build-macos, build-windows]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist-release
           merge-multiple: true
@@ -223,7 +223,7 @@ jobs:
         working-directory: dist-release
         run: sha256sum * > checksums.txt
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: Glyph v${{ needs.verify-version.outputs.version }}
