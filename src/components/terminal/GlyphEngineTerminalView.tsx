@@ -1067,7 +1067,7 @@ export function GlyphEngineTerminalView({
     const overlay = suggestionOverlayRef.current;
     if (overlay && overlay.style.display !== "none") {
       overlay.style.display = "none";
-      overlay.textContent = "";
+      overlay.replaceChildren();
     }
   };
 
@@ -1174,12 +1174,32 @@ export function GlyphEngineTerminalView({
     const suffix = full.slice(input.length);
     if (room <= 0 || !suffix) return;
     const { cellWidth, cellHeight } = renderer.getCellMetrics();
+    const origin = canvasOrigin();
     suggestionRef.current = { suffix };
-    overlay.textContent = suffix.length > room ? `${suffix.slice(0, room - 1)}…` : suffix;
-    overlay.style.left = `${cursor.col * cellWidth}px`;
-    overlay.style.top = `${cursor.row * cellHeight}px`;
+    // One fixed-width box per character, so the ghost text lands on the
+    // grid's cells exactly: the cell width is the font's advance rounded
+    // up to whole pixels, and plain DOM text would drift left of it.
+    const chars = Array.from(suffix.length > room ? `${suffix.slice(0, room - 1)}…` : suffix);
+    overlay.replaceChildren(
+      ...chars.map((ch) => {
+        const cell = document.createElement("span");
+        cell.textContent = ch;
+        cell.style.width = `${cellWidth}px`;
+        return cell;
+      }),
+    );
+    overlay.style.left = `${origin.left + cursor.col * cellWidth}px`;
+    overlay.style.top = `${origin.top + cursor.row * cellHeight}px`;
     overlay.style.height = `${cellHeight}px`;
+    overlay.style.lineHeight = `${cellHeight}px`;
     overlay.style.display = "block";
+  };
+
+  /** Where the canvas's top-left cell sits inside the host, whose padding
+   * offsets it — overlays positioned in cell units add this. */
+  const canvasOrigin = (): { left: number; top: number } => {
+    const canvas = canvasRef.current;
+    return canvas ? { left: canvas.offsetLeft, top: canvas.offsetTop } : { left: 0, top: 0 };
   };
 
   const isReportingMouse = (event: { shiftKey: boolean }) =>
@@ -1634,9 +1654,10 @@ export function GlyphEngineTerminalView({
     const anchor = imeAnchorRef.current;
     if (!overlay || !renderer || !anchor) return;
     const { cellWidth, cellHeight } = renderer.getCellMetrics();
+    const origin = canvasOrigin();
     overlay.textContent = event.data;
-    overlay.style.left = `${anchor.col * cellWidth}px`;
-    overlay.style.top = `${anchor.row * cellHeight}px`;
+    overlay.style.left = `${origin.left + anchor.col * cellWidth}px`;
+    overlay.style.top = `${origin.top + anchor.row * cellHeight}px`;
     overlay.style.minWidth = `${cellWidth}px`;
     overlay.style.height = `${cellHeight}px`;
     overlay.style.display = event.data ? "block" : "none";

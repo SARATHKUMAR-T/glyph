@@ -470,6 +470,12 @@
   z-index: 5;
 }
 
+.glyph-canvas-suggestion-overlay > span {
+  display: inline-block;
+  text-align: center;
+  overflow: visible;
+}
+
 /* Scrollback position indicator + drag-to-scroll, drawn as a DOM overlay
    rather than inside the canvas — see GlyphEngineTerminalView's
    updateScrollbarThumb. Replaces the themed native scrollbar the old
