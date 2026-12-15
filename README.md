@@ -17,7 +17,13 @@ cursors to remappable shortcuts and split panes.
 
 ------------------------------------------------------------------------
 
-## 🆕 What's New in v0.9.0
+## 🆕 What's New in v0.9.1
+
+-   Auto-complete suggestions now line up with the cursor. Before, the dim suggested text could start a little off from where you were typing, and long suggestions drifted to the left
+
+------------------------------------------------------------------------
+
+## What's New in v0.9.0
 
 -   **Auto-complete suggestions.** As you type at the prompt, Glyph shows the likely rest of the command as dim text after the cursor. Press **Tab** to accept it or **Esc** to hide it. When nothing is shown, Tab does your shell's normal completion. Suggestions come from your bash, zsh and fish history (commands you ran in the current folder rank first), files and folders, the subcommands and flags of common tools like git, npm, cargo, docker and kubectl, and hosts from `~/.ssh/config`. Everything stays on your computer. Turn it off in Settings → Auto-complete Suggestions
 -   Selecting text and then scrolling keeps the selection on the text you picked. You can start a selection at the bottom, scroll up with the mouse wheel while holding the button, and copy everything in between. Search highlights also stay on their match when you scroll
